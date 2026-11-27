@@ -1,0 +1,26 @@
+{
+  "name": "trench-trivia",
+  "version": "1.0.0",
+  "description": "Multiplayer rare-answer trivia party game",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/balci7968260841692/bot.git"
+  },
+  "author": "",
+  "license": "ISC",
+  "bugs": {
+    "url": "https://github.com/balci7968260841692/bot/issues"
+  },
+  "homepage": "https://github.com/balci7968260841692/bot#readme",
+  "dependencies": {
+    "express": "^4.22.3",
+    "socket.io": "^4.8.4"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}

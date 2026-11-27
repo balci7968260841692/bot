@@ -1,0 +1,287 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Trench Trivia</title>
+<style>
+  :root { --ink:#e8f4ff; --dim:#8fb3cc; --accent:#4fd1c5; --warn:#ff8a80; --card:rgba(255,255,255,.07); --line:rgba(255,255,255,.14); }
+  * { box-sizing: border-box; }
+  html, body { margin:0; min-height:100%; }
+  body { font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; color:var(--ink);
+    background: linear-gradient(#0d4f73, #031522) fixed; transition: background 1s; min-height:100vh; }
+  main { max-width: 640px; margin: 0 auto; padding: 24px 16px 60px; }
+  h1 { font-size: 2rem; margin: 8px 0 4px; letter-spacing: .02em; }
+  h2 { font-size: 1.5rem; margin: 0 0 12px; line-height: 1.25; }
+  .sub { color: var(--dim); margin: 0 0 24px; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 14px; padding: 18px; margin-bottom: 16px; }
+  label { display:block; font-size:.85rem; color:var(--dim); margin: 0 0 6px; }
+  input, select { width:100%; font: inherit; color: var(--ink); background: rgba(0,0,0,.3); border:1px solid var(--line);
+    border-radius:10px; padding: 12px; margin-bottom: 12px; }
+  input:focus, select:focus { outline: 2px solid var(--accent); }
+  button { font: inherit; font-weight: 600; border: 0; border-radius: 10px; padding: 12px 18px; cursor: pointer;
+    background: var(--accent); color: #032; }
+  button.ghost { background: transparent; color: var(--ink); border: 1px solid var(--line); }
+  button:disabled { opacity: .5; cursor: default; }
+  .row { display:flex; gap: 10px; flex-wrap: wrap; } .row > * { flex: 1; min-width: 120px; }
+  .err { color: var(--warn); min-height: 1.3em; margin: 6px 0 0; }
+  .code { font-size: 2.4rem; font-weight: 800; letter-spacing: .25em; color: var(--accent); }
+  ul.players { list-style:none; padding:0; margin:0; }
+  ul.players li { display:flex; justify-content:space-between; align-items:center; padding: 8px 0; border-bottom: 1px solid var(--line); }
+  ul.players li:last-child { border-bottom: 0; }
+  .tag { font-size:.75rem; padding: 2px 8px; border-radius: 99px; background: rgba(79,209,197,.2); color: var(--accent); margin-left: 6px; }
+  .off { opacity: .45; }
+  .timer { height: 8px; background: rgba(255,255,255,.12); border-radius: 99px; overflow: hidden; margin: 8px 0 16px; }
+  .timer > div { height: 100%; background: var(--accent); width: 100%; transition: width .25s linear; }
+  .meta { display:flex; justify-content:space-between; color: var(--dim); font-size: .9rem; }
+  .feedback { min-height: 1.4em; margin-top: 4px; }
+  .ok { color: var(--accent); }
+  .tier { font-weight: 700; }
+  table { width: 100%; border-collapse: collapse; }
+  td { padding: 8px 4px; border-bottom: 1px solid var(--line); vertical-align: top; }
+  td.num { text-align: right; white-space: nowrap; }
+  .small { font-size: .85rem; color: var(--dim); }
+  .podium { font-size: 1.15rem; }
+  .hidden { display: none !important; }
+  .t0{color:#cde8ff}.t1{color:#9fe3ff}.t2{color:#7cf0c8}.t3{color:#b39dff}.t4{color:#ff9de2}.t5{color:#ffd166}
+</style>
+</head>
+<body>
+<main>
+  <h1>Trench Trivia</h1>
+  <p class="sub">Answer each prompt with something that's correct and that nobody else thinks of. Rarer answers take you deeper.</p>
+
+  <!-- HOME -->
+  <section id="home">
+    <div class="card">
+      <label for="name">Your name</label>
+      <input id="name" maxlength="16" placeholder="e.g. Sam" autocomplete="off">
+      <div class="row">
+        <button id="create">Create room</button>
+      </div>
+    </div>
+    <div class="card">
+      <label for="code">Have a room code?</label>
+      <input id="code" maxlength="4" placeholder="ABCD" autocomplete="off" style="text-transform:uppercase">
+      <button id="join" class="ghost">Join room</button>
+      <p class="err" id="homeErr"></p>
+    </div>
+    <div class="card small">
+      <b>How scoring works</b><br>
+      Every prompt has a list of accepted answers ranked from common to obscure. The more obscure your answer, the deeper the tier:
+      <span id="tierList"></span>.
+      If friends give the <i>same</i> answer as you, you all drop one tier for each match. Each point is 10 m of depth.
+    </div>
+  </section>
+
+  <!-- LOBBY -->
+  <section id="lobby" class="hidden">
+    <div class="card">
+      <div class="small">Room code</div>
+      <div class="code" id="lobbyCode"></div>
+      <div class="row" style="margin-top:8px">
+        <button class="ghost" id="copyLink">Copy invite link</button>
+      </div>
+      <p class="small" id="copyMsg"></p>
+    </div>
+    <div class="card">
+      <b>Divers</b>
+      <ul class="players" id="lobbyPlayers"></ul>
+    </div>
+    <div class="card" id="hostBox">
+      <div class="row">
+        <div><label for="rounds">Prompts</label>
+          <select id="rounds"><option>5</option><option selected>7</option><option>10</option></select></div>
+        <div><label for="seconds">Seconds each</label>
+          <select id="seconds"><option>15</option><option>20</option><option selected>25</option><option>30</option><option>45</option></select></div>
+      </div>
+      <button id="start" style="width:100%">Start the dive</button>
+    </div>
+    <p class="small" id="waitHost">Waiting for the host to start…</p>
+  </section>
+
+  <!-- QUESTION -->
+  <section id="question" class="hidden">
+    <div class="meta"><span id="qRound"></span><span id="qTime"></span></div>
+    <div class="timer"><div id="qBar"></div></div>
+    <div class="card">
+      <h2 id="qPrompt"></h2>
+      <form id="answerForm">
+        <input id="answer" placeholder="Type a rare answer…" autocomplete="off" maxlength="60">
+        <button id="submit" style="width:100%">Lock it in</button>
+      </form>
+      <p class="feedback" id="feedback"></p>
+    </div>
+    <div class="card"><ul class="players" id="qPlayers"></ul></div>
+  </section>
+
+  <!-- REVEAL -->
+  <section id="reveal" class="hidden">
+    <div class="meta"><span id="rRound"></span><span id="rTime"></span></div>
+    <div class="card">
+      <h2 id="rPrompt"></h2>
+      <table id="rTable"></table>
+      <p class="small" id="rExtra"></p>
+    </div>
+    <div class="card"><b>Standings</b><table id="rStand"></table></div>
+    <button id="next" class="hidden" style="width:100%">Next prompt</button>
+  </section>
+
+  <!-- FINAL -->
+  <section id="final" class="hidden">
+    <div class="card">
+      <h2>Dive complete</h2>
+      <table id="fStand" class="podium"></table>
+    </div>
+    <div class="row" id="finalHost">
+      <button id="again">Play again</button>
+      <button id="lobbyBtn" class="ghost">Back to lobby</button>
+    </div>
+    <p class="small" id="finalWait">Waiting for the host…</p>
+  </section>
+</main>
+
+<script src="/socket.io/socket.io.js"></script>
+<script>
+const $ = (id) => document.getElementById(id);
+const store = {
+  get(k) { try { return localStorage.getItem(k); } catch { return null; } },
+  set(k, v) { try { localStorage.setItem(k, v); } catch {} },
+};
+let clientId = store.get("tt_id");
+if (!clientId) { clientId = Math.random().toString(36).slice(2) + Date.now().toString(36); store.set("tt_id", clientId); }
+$("name").value = store.get("tt_name") || "";
+const params = new URLSearchParams(location.search);
+if (params.get("room")) $("code").value = params.get("room").toUpperCase();
+
+const socket = io();
+let skew = 0, state = null, myCode = null, locked = false, lastKey = "";
+const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;" }[c]));
+const meters = (pts) => (pts * (state?.metersPerPoint || 10)).toLocaleString() + " m";
+
+function join(code) {
+  const name = $("name").value.trim();
+  if (!name) { $("homeErr").textContent = "Enter your name first."; return; }
+  store.set("tt_name", name);
+  socket.emit("join", { code, name, clientId }, (res) => {
+    if (res.error) { $("homeErr").textContent = res.error; return; }
+    myCode = res.code;
+    history.replaceState(null, "", "?room=" + res.code);
+  });
+}
+$("create").onclick = () => join(null);
+$("join").onclick = () => join($("code").value.trim());
+$("code").addEventListener("keydown", (e) => { if (e.key === "Enter") join($("code").value.trim()); });
+socket.on("connect", () => { if (myCode) join(myCode); });
+
+$("copyLink").onclick = async () => {
+  const url = location.origin + location.pathname + "?room=" + myCode;
+  try { await navigator.clipboard.writeText(url); $("copyMsg").textContent = "Copied: " + url; }
+  catch { $("copyMsg").textContent = url; }
+};
+$("rounds").onchange = $("seconds").onchange = () =>
+  socket.emit("settings", { rounds: $("rounds").value, seconds: $("seconds").value });
+$("start").onclick = $("again").onclick = () => socket.emit("start");
+$("lobbyBtn").onclick = () => socket.emit("toLobby");
+$("next").onclick = () => socket.emit("next");
+
+$("answerForm").onsubmit = (e) => {
+  e.preventDefault();
+  if (locked) return;
+  const val = $("answer").value.trim();
+  if (!val) return;
+  socket.emit("answer", val, (res) => {
+    if (res.invalid) { $("feedback").innerHTML = `<span style="color:var(--warn)">“${esc(val)}” isn't on the list. Try another!</span>`; $("answer").select(); }
+    else if (res.ok) {
+      locked = true; $("answer").disabled = $("submit").disabled = true;
+      $("feedback").innerHTML = `<span class="ok">Locked in: <b>${esc(res.matched)}</b>. Waiting for the others…</span>`;
+    } else if (res.error) $("feedback").textContent = res.error;
+  });
+};
+
+function show(id) {
+  for (const s of ["home", "lobby", "question", "reveal", "final"]) $(s).classList.toggle("hidden", s !== id);
+}
+function tierHtml(t) { return t == null ? "—" : `<span class="tier t${t}">${esc(state.tiers[t].name)}</span>`; }
+function standings(el) {
+  const ps = [...state.players].sort((a, b) => b.score - a.score);
+  el.innerHTML = ps.map((p, i) =>
+    `<tr class="${p.connected ? "" : "off"}"><td>${i + 1}. ${esc(p.name)}${p.id === clientId ? ' <span class="tag">you</span>' : ""}</td>
+     <td class="num">${p.score} pts</td><td class="num small">${meters(p.score)}</td></tr>`).join("");
+}
+function setDepth() {
+  const me = state.players.find((p) => p.id === clientId);
+  const max = 100 * (state.totalRounds || 7);
+  const f = Math.min(1, (me?.score || 0) / (max * 0.6));
+  const top = `hsl(200, 70%, ${26 - f * 20}%)`, bot = `hsl(215, 80%, ${8 - f * 6}%)`;
+  document.body.style.background = `linear-gradient(${top}, ${bot}) fixed`;
+}
+
+socket.on("state", (s) => {
+  state = s;
+  skew = Date.now() - s.now;
+  const isHost = s.hostId === clientId;
+  setDepth();
+  $("tierList").innerHTML = s.tiers.map((t, i) => `<span class="t${i}">${esc(t.name)} (${t.points})</span>`).join(" → ");
+
+  if (s.phase === "lobby") {
+    show("lobby");
+    $("lobbyCode").textContent = s.code;
+    $("lobbyPlayers").innerHTML = s.players.map((p) =>
+      `<li><span>${esc(p.name)}${p.id === s.hostId ? '<span class="tag">host</span>' : ""}${p.id === clientId ? '<span class="tag">you</span>' : ""}</span></li>`).join("");
+    $("hostBox").classList.toggle("hidden", !isHost);
+    $("waitHost").classList.toggle("hidden", isHost);
+    $("rounds").value = s.settings.rounds; $("seconds").value = s.settings.seconds;
+  }
+
+  if (s.phase === "question") {
+    show("question");
+    const key = s.round + ":" + s.prompt + ":" + s.deadline;
+    const me = s.players.find((p) => p.id === clientId);
+    if (key !== lastKey) {
+      lastKey = key;
+      locked = !!me?.answered;
+      $("answer").value = ""; $("feedback").textContent = "";
+      $("answer").disabled = $("submit").disabled = locked;
+      if (locked) $("feedback").innerHTML = '<span class="ok">Locked in. Waiting for the others…</span>';
+      else setTimeout(() => $("answer").focus(), 50);
+    }
+    $("qRound").textContent = `Prompt ${s.round + 1} of ${s.totalRounds}`;
+    $("qPrompt").textContent = s.prompt;
+    $("qPlayers").innerHTML = s.players.map((p) =>
+      `<li class="${p.connected ? "" : "off"}"><span>${esc(p.name)}</span><span class="small">${p.answered ? "✔ locked in" : "thinking…"}</span></li>`).join("");
+  }
+
+  if (s.phase === "reveal") {
+    show("reveal");
+    $("rRound").textContent = `Prompt ${s.round + 1} of ${s.totalRounds}`;
+    $("rPrompt").textContent = s.prompt;
+    $("rTable").innerHTML = s.reveal.results.map((r) =>
+      `<tr><td><b>${esc(r.name)}</b><br><span class="small">${r.answer ? esc(r.answer) : "no answer"}${r.sharedWith ? ` · shared with ${r.sharedWith}` : ""}</span></td>
+       <td class="num">${tierHtml(r.tier)}<br><span class="small">+${r.points}</span></td></tr>`).join("");
+    $("rExtra").innerHTML = `Most common: ${s.reveal.commonest.map(esc).join(", ")}<br>Deep cuts nobody said: ${s.reveal.deepest.map(esc).join(", ")}`;
+    standings($("rStand"));
+    $("next").classList.toggle("hidden", !isHost);
+  }
+
+  if (s.phase === "final") {
+    show("final");
+    standings($("fStand"));
+    $("finalHost").classList.toggle("hidden", !isHost);
+    $("finalWait").classList.toggle("hidden", isHost);
+  }
+});
+
+setInterval(() => {
+  if (!state || !state.deadline) return;
+  const left = Math.max(0, (state.deadline + skew - Date.now()) / 1000);
+  if (state.phase === "question") {
+    $("qTime").textContent = Math.ceil(left) + "s";
+    $("qBar").style.width = (100 * left / state.settings.seconds) + "%";
+  } else if (state.phase === "reveal") {
+    $("rTime").textContent = `next in ${Math.ceil(left)}s`;
+  }
+}, 250);
+</script>
+</body>
+</html>
