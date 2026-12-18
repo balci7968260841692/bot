@@ -14,15 +14,28 @@ transposition table, killer/history move ordering, null-move pruning,
 late-move reductions, check extensions, capture quiescence, and an
 aggressive evaluation (king attack, pawn storms, mobility, passed
 pawns, bishop pair, rook files) on top of material + piece-square
-tables. A small opening book gives varied, sharp openings (Ruy Lopez /
-Italian / open Sicilian as White; Sicilian / Caro-Kann / KID as Black —
-never the French, Tanam would not allow it)
-instead of the same first moves every game. Mates and free material are
-always taken; aggression never overrides hanging a piece.
+tables.
 
-Tune with KINTEQ_RANDOM_CP (default 20, picks randomly among moves
-within that many centipawns of best; mates are never randomized away)
-and KINTEQ_MAX_DEPTH (default 6).
+Playstyle (Dec 18, 2026, Itkan: "Tanam prefers chaos, random moves,
+hidden nonsense and sacrifices"): the engine still searches honestly,
+then root selection tilts hard toward Tanam — material sacrifices that
+buy king attack, poisoned offers/traps the opponent will regret
+capturing, forcing moves, knight reroutes ("it had business"), rook
+lifts, king walks, gambit openings — chosen by softmax among moves
+whose exact search score is within a chaos window of best. Guardrails:
+mates are never randomized away, no candidate below the window floor is
+ever picked, queen/rook offers need check/trap/search compensation,
+and when clearly winning (or the opponent is low on clock) chaos
+narrows and it simplifies like an executioner — chaos early,
+conversion late, per canon. Opening book: sharp lines plus gambits
+(King's Gambit, Danish, Evans, Smith-Morra, Budapest, Latvian, Benko,
+Dutch; never the French as Black — Tanam).
+
+Tune with KINTEQ_CHAOS=0 (solid engine, old behaviour),
+KINTEQ_CHAOS_CP (default 150, root window), KINTEQ_SAC_BONUS (90),
+KINTEQ_TRAP_BONUS (70), KINTEQ_CHAOS_TEMP (70, softmax temperature),
+KINTEQ_RANDOM_CP (default 20, solid-mode randomisation) and
+KINTEQ_MAX_DEPTH (default 6).
 """
 import argparse
 import json
@@ -47,6 +60,13 @@ BASE = "https://lichess.org"
 ACCOUNT = "kinteq"
 MAX_DEPTH = int(os.environ.get("KINTEQ_MAX_DEPTH", "6"))
 RANDOM_CP = int(os.environ.get("KINTEQ_RANDOM_CP", "20"))
+# Tanam playstyle: chaos, sacrifices, hidden nonsense. KINTEQ_CHAOS=0
+# reverts to the solid engine (eval, book and root selection).
+CHAOS_ENABLED = os.environ.get("KINTEQ_CHAOS", "1") != "0"
+CHAOS_CP = int(os.environ.get("KINTEQ_CHAOS_CP", "150"))
+SAC_BONUS = int(os.environ.get("KINTEQ_SAC_BONUS", "90"))
+TRAP_BONUS = int(os.environ.get("KINTEQ_TRAP_BONUS", "70"))
+CHAOS_TEMP = max(5, int(os.environ.get("KINTEQ_CHAOS_TEMP", "70")))
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -128,7 +148,7 @@ def _king_zone(king_sq):
     return zone
 
 
-def _side_score(board, color, endgame):
+def _side_score(board, color, endgame, chaos=False):
     """Score from `color`'s perspective (positive = good for color)."""
     score = 0
     enemy = not color
@@ -200,20 +220,35 @@ def _side_score(board, color, endgame):
                 score -= 12
             # Pawn storm: advanced pawns near the enemy king's file.
             if abs(file_i - king_file) <= 1 and rel_rank >= 4 and not endgame:
-                score += (rel_rank - 3) * 9
+                score += (rel_rank - 3) * (13 if chaos else 9)
     if bishops >= 2:
         score += 30
     # King attack: escalates with the number of attackers; needs a queen
     # on the board to be a real mating threat, halved without one.
+    # Chaos mode values the attack higher and higher still when the
+    # enemy king's pawn shield is already torn open — this is what lets
+    # the search itself prefer sacrifice lines, not just root tilts.
     if attackers >= 2 and not endgame:
-        bonus = attack_units * attackers // 4
+        bonus = attack_units * attackers // (3 if chaos else 4)
         if not board.pieces(chess.QUEEN, color):
-            bonus //= 2
-        score += min(bonus, 220)
+            bonus = bonus * 2 // 3 if chaos else bonus // 2
+        score += min(bonus, 320 if chaos else 220)
+        if chaos and enemy_king is not None:
+            kf, kr = chess.square_file(enemy_king), chess.square_rank(enemy_king)
+            step = 1 if enemy == chess.WHITE else -1
+            missing = 0
+            for df in (-1, 0, 1):
+                f, r = kf + df, kr + step
+                if 0 <= f <= 7 and 0 <= r <= 7:
+                    p = board.piece_at(chess.square(f, r))
+                    if not (p and p.piece_type == chess.PAWN
+                            and p.color == enemy):
+                        missing += 1
+            score += missing * 16 * min(attackers, 3) // 2
     return score
 
 
-def evaluate(board):
+def evaluate(board, chaos=CHAOS_ENABLED):
     """Centipawns from the side-to-move's perspective."""
     if board.is_checkmate():
         return -MATE
@@ -226,8 +261,8 @@ def evaluate(board):
         for pt in (chess.KNIGHT, chess.BISHOP, chess.ROOK)
         for c in (chess.WHITE, chess.BLACK))
     endgame = not queens or minors_majors <= 4
-    score = _side_score(board, chess.WHITE, endgame) - \
-        _side_score(board, chess.BLACK, endgame)
+    score = _side_score(board, chess.WHITE, endgame, chaos) - \
+        _side_score(board, chess.BLACK, endgame, chaos)
     # King safety: pawn shield in front of own king (middlegame only).
     if not endgame:
         for color, sign in ((chess.WHITE, 1), (chess.BLACK, -1)):
@@ -242,7 +277,9 @@ def evaluate(board):
                 if 0 <= f <= 7 and 0 <= r <= 7:
                     p = board.piece_at(chess.square(f, r))
                     if p and p.piece_type == chess.PAWN and p.color == color:
-                        shield += 11
+                        # Chaos: Tanam does not worship his own pawn
+                        # shield; pushing it while attacking is fine.
+                        shield += 6 if chaos else 11
             score += sign * shield
     score += 8 if board.turn == chess.WHITE else -8  # tempo
     return score if board.turn == chess.WHITE else -score
@@ -251,8 +288,9 @@ def evaluate(board):
 # --- search ----------------------------------------------------------------
 
 class Searcher:
-    def __init__(self, deadline):
+    def __init__(self, deadline, chaos=CHAOS_ENABLED):
         self.deadline = deadline
+        self.chaos = chaos
         self.tt = {}
         self.killers = [[None, None] for _ in range(64)]
         self.history = {}
@@ -295,7 +333,7 @@ class Searcher:
         if board.is_stalemate() or board.is_insufficient_material():
             return 0
         in_check = board.is_check()
-        stand = evaluate(board)
+        stand = evaluate(board, self.chaos)
         if ply > 10:
             return stand
         if not in_check:
@@ -447,10 +485,39 @@ BOOK_LINES = [
     (20, "c2c4 e7e5 b1c3 g8f6 g1f3 b8c6"),
     (15, "g1f3 d7d5 d2d4 g8f6 c2c4 e7e6"),
 ]
+# Chaos book (Tanam playstyle): gambits and hidden nonsense, playable
+# but rude. Weighted below the main repertoire so they are spice, not
+# the whole diet. No Bongcloud: a joke king move in a rated game
+# against a stranger is throwing, not chaos — the king-walk root bonus
+# produces enough nonsense in closed positions. Never the French.
+CHAOS_BOOK_LINES = [
+    # White gambits
+    (18, "e2e4 e7e5 f2f4 e5f4 g1f3 g7g5 h2h4 g5g4 f3e5"),      # King's Gambit
+    (10, "e2e4 e7e5 f2f4 d7d5 e4d5 e5e4 d2d3 g8f6"),          # Falkbeer counter
+    (18, "e2e4 e7e5 d2d4 e5d4 c2c3 d4c3 f1c4 c3b2 c1b2"),      # Danish
+    (20, "e2e4 e7e5 g1f3 b8c6 f1c4 f8c5 b2b4 c5b4 c2c3 b4a5 d2d4"),  # Evans
+    (20, "e2e4 c7c5 d2d4 c5d4 c2c3 d4c3 b1c3 b8c6 g1f3 d7d6 f1c4"),  # Smith-Morra
+    (12, "e2e4 c7c5 b2b4 c5b4 a2a3"),                          # Wing Gambit
+    (6, "e2e4 e7e5 g1f3 b8c6 b1c3 g8f6 f3e5 c6e5 d2d4"),       # Halloween (rare)
+    (15, "e2e4 c7c6 d2d4 d7d5 f2f3"),                          # Fantasy vs Caro
+    (4, "g2g4 d7d5 f1g2"),                                     # Grob (very rare)
+    # Black counter-gambits / chaos defences
+    (20, "d2d4 g8f6 c2c4 e7e5 d4e5 f6g4"),                     # Budapest
+    (12, "e2e4 e7e5 g1f3 f7f5 e4f5 e5e4 f3e5"),                # Latvian
+    (8, "d2d4 e7e5 d4e5 b8c6 g1f3 d8e7"),                      # Englund
+    (10, "e2e4 e7e5 g1f3 d7d5"),                               # Elephant
+    (15, "e2e4 d7d5 e4d5 d8d5 b1c3 d5a5"),                     # Scandinavian
+    (18, "d2d4 f7f5 g2g3 g8f6 f1g2 g7g6"),                     # Dutch Leningrad
+    (20, "d2d4 g8f6 c2c4 c7c5 d4d5 b7b5"),                     # Benko
+    (12, "d2d4 d7d5 c2c4 e7e5"),                               # Albin Counter-Gambit
+    (15, "e2e4 g7g6 d2d4 f8g7 b1c3 d7d6"),                     # Modern
+    (15, "d2d4 g8f6 c2c4 c7c5 d4d5 e7e6"),                     # Benoni-ish
+]
 _BOOK = [(w, line.split()) for w, line in BOOK_LINES]
+_CHAOS_BOOK = _BOOK + [(w, line.split()) for w, line in CHAOS_BOOK_LINES]
 
 
-def book_move(board):
+def book_move(board, chaos=CHAOS_ENABLED):
     """Weighted random book move if the game so far follows a line."""
     if board.fen() != chess.STARTING_FEN and not board.move_stack:
         return None
@@ -458,7 +525,7 @@ def book_move(board):
     if len(played) > 14:
         return None
     options = {}
-    for weight, line in _BOOK:
+    for weight, line in (_CHAOS_BOOK if chaos else _BOOK):
         if line[:len(played)] == played and len(line) > len(played):
             nxt = line[len(played)]
             options[nxt] = options.get(nxt, 0) + weight
@@ -469,19 +536,285 @@ def book_move(board):
     return legal[random.choices(list(options), weights=list(options.values()))[0]]
 
 
-def pick_move(board, time_budget=2.0, random_cp=RANDOM_CP, max_depth=MAX_DEPTH):
+# --- Tanam playstyle: chaos root selection ---------------------------------
+# The search stays honest; chaos lives in (a) the eval's higher price
+# for king attack / torn shields, (b) the gambit book, and (c) root
+# selection: among moves whose EXACT score is within a window of best,
+# softmax-pick with bonuses for sacrifices, traps and nonsense.
+# "Then they will not expect it" — but the floor is hard: nothing
+# below best-window is ever played, mates are never randomised away.
+
+def _attack_index(board, color):
+    """How hard `color` is bearing down on the enemy king zone."""
+    enemy_king = board.king(not color)
+    if enemy_king is None:
+        return 0
+    zone = _king_zone(enemy_king)
+    total = 0
+    attackers = 0
+    for square, piece in board.piece_map().items():
+        if piece.color != color or piece.piece_type not in ATTACK_W:
+            continue
+        hits = len(board.attacks(square) & zone)
+        if hits:
+            attackers += 1
+            total += ATTACK_W[piece.piece_type] * min(hits, 3)
+    return total + attackers * 15
+
+
+def _see(board, square):
+    """Static exchange: material side-to-move can win on `square`."""
+    captures = [m for m in board.legal_moves
+                if m.to_square == square and board.is_capture(m)]
+    if not captures:
+        return 0
+    captures.sort(key=lambda m: VALUES[board.piece_at(m.from_square).piece_type])
+    move = captures[0]
+    victim = board.piece_at(square)
+    gain = VALUES[victim.piece_type] if victim else VALUES[chess.PAWN]
+    board.push(move)
+    gain -= max(0, _see(board, square))
+    board.pop()
+    return gain
+
+
+def _offered_material(board, move):
+    """Net material this move offers up if the opponent grabs it.
+
+    Bxh7+ offers ~230 (bishop for pawn), a poisoned pawn offers 100,
+    a sound capture offers 0. This is the sacrifice detector.
+    """
+    victim = board.piece_at(move.to_square)
+    captured = VALUES[victim.piece_type] if victim else (
+        VALUES[chess.PAWN] if board.is_en_passant(move) else 0)
+    board.push(move)
+    try:
+        return max(0, _see(board, move.to_square) - captured)
+    finally:
+        board.pop()
+
+
+def _trap_bonus(board, move, best, searcher):
+    """Poisoned offer? If greedy captures lose for the opponent, bonus.
+
+    Only checked for moves that offer material. A capture counts as a
+    trap if it wins material on the spot yet quiescence says we are
+    still fine (>= best-40) — they grabbed the bait and it bites.
+    """
+    board.push(move)
+    try:
+        bonus = 0
+        for reply in list(board.legal_moves):
+            if not board.is_capture(reply):
+                continue
+            victim = board.piece_at(reply.to_square)
+            attacker = board.piece_at(reply.from_square)
+            if victim is None or attacker is None:
+                continue
+            if VALUES[victim.piece_type] - VALUES[attacker.piece_type] < -100:
+                continue  # not a greedy capture anyone would play
+            board.push(reply)
+            searcher.aborted = False
+            # Depth-3 search, not just quiescence: mate nets after a
+            # greedy capture (Rxh7 Kxh7 Qh5+ Kg8 Qh7#) are the point.
+            score_us = searcher.search(board, 3, -MATE - 1, MATE + 1, 0)
+            board.pop()
+            if searcher.aborted:
+                break
+            if score_us >= best - 40:
+                bonus = max(bonus, TRAP_BONUS)
+                if score_us > MATE - 1000:
+                    bonus = max(bonus, TRAP_BONUS + 60)
+        return bonus
+    finally:
+        board.pop()
+
+
+def _chaos_bonus(board, move, score, best, executioner, searcher=None,
+                 allow_trap=True):
+    """Tanam tilt for one root move. Returns (bonus, info dict)."""
+    color = board.turn
+    piece = board.piece_at(move.from_square)
+    victim = board.piece_at(move.to_square)
+    captured = VALUES[victim.piece_type] if victim else 0
+    offered = _offered_material(board, move)
+    attack_before = _attack_index(board, color)
+    board.push(move)
+    gives_check = board.is_check()
+    attack_after = _attack_index(board, color)
+    enemy_king = board.king(not color)
+    board.pop()
+    king_dist = (chess.square_distance(move.to_square, enemy_king)
+                 if enemy_king is not None else 9)
+    bonus = 0
+    tags = []
+    # Sacrifices that buy attack: check, king-zone landing, attack
+    # index jump, or a pawn sac that opens lines (attack jump covers).
+    if offered >= 70:
+        attack_gain = attack_after - attack_before
+        if gives_check or king_dist <= 2 or attack_gain >= 40:
+            sac = SAC_BONUS * min(offered, 400) // 400 + 25
+            if gives_check:
+                sac += 30
+            if king_dist <= 1:
+                sac += 20  # Greek-gift territory
+            bonus += sac // 2 if executioner else sac
+            tags.append(f"sac{offered}")
+        elif score >= best - 60:
+            # Looks like a blunder, search says fine: hidden nonsense.
+            bonus += 35
+            tags.append("fake-blunder")
+    # Traps / poisoned offers.
+    trap = 0
+    if allow_trap and offered >= 70 and searcher is not None:
+        trap = _trap_bonus(board, move, best, searcher)
+        if trap:
+            bonus += trap
+            tags.append("trap")
+    # Forcing moves: then they will not expect it, and must reply.
+    if gives_check:
+        bonus += 30
+        tags.append("check")
+    if captured >= 300:
+        bonus += 12
+    # Knight business: same knight again. It had business.
+    if (piece.piece_type == chess.KNIGHT and len(board.move_stack) >= 2
+            and board.move_stack[-2].to_square == move.from_square):
+        bonus += 45
+        tags.append("knight-business")
+    # Rook lift to the third rank, swinging toward the king.
+    rel_rank = chess.square_rank(move.to_square) if color == chess.WHITE \
+        else 7 - chess.square_rank(move.to_square)
+    if piece.piece_type == chess.ROOK and rel_rank == 2 and not captured:
+        bonus += 22
+        tags.append("rook-lift")
+    # King walk in the middlegame (not castling, not the endgame).
+    queens_on = bool(board.pieces(chess.QUEEN, chess.WHITE)
+                     or board.pieces(chess.QUEEN, chess.BLACK))
+    if (piece.piece_type == chess.KING and queens_on
+            and board.fullmove_number > 8
+            and abs(chess.square_file(move.to_square)
+                    - chess.square_file(move.from_square)) == 1):
+        bonus += 25
+        tags.append("king-walk")
+    # Pawn push in front of own king while attacking: who cares.
+    own_king = board.king(color)
+    if (piece.piece_type == chess.PAWN and own_king is not None
+            and chess.square_distance(move.from_square, own_king) <= 1
+            and attack_before >= 50):
+        bonus += 20
+        tags.append("shield-push")
+    # Keep queens on while attacking; trade them when executing.
+    queen_trade = (piece.piece_type == chess.QUEEN and victim is not None
+                   and victim.piece_type == chess.QUEEN)
+    if queen_trade:
+        bonus += 55 if executioner else -60
+        tags.append("queen-trade")
+    # Simplification: executioner loves trades, chaos hates dead ones.
+    if captured and victim is not None and \
+            abs(captured - VALUES[piece.piece_type]) <= 60:
+        bonus += 35 if executioner else -18
+    if executioner and captured:
+        bonus += 25
+    # Slight penalty for the most natural quiet developing move when
+    # forcing alternatives exist: predictability is beneath him.
+    if (not captured and not gives_check and board.fullmove_number <= 12
+            and piece.piece_type in (chess.KNIGHT, chess.BISHOP)
+            and chess.square_rank(move.from_square) in (0, 7)):
+        bonus -= 10
+    info = {"offered": offered, "trap": trap, "check": gives_check,
+            "tags": tags, "bonus": bonus}
+    return bonus, info
+
+
+def _chaos_window(board, best, executioner):
+    """Root window in cp: wide when sharp/equal, narrow when decided."""
+    if executioner or best > 320 or best < -300:
+        return 50
+    sharp = (_attack_index(board, board.turn) >= 60
+             or _attack_index(board, not board.turn) >= 60)
+    window = CHAOS_CP + (30 if sharp else 0)
+    if abs(best) > 180:
+        window = min(window, 90)
+    return window
+
+
+def _chaos_pick(board, exact_scored, best, opp_clock_ms, searcher,
+                window_cap=None):
+    """Softmax-pick among exact-scored candidates inside the window.
+
+    exact_scored: [(score, move)] with true (full-window) scores.
+    Returns (move, info) — info lists candidates for tests/reporting.
+    """
+    executioner = best > 320 or (opp_clock_ms is not None
+                                  and opp_clock_ms < 20_000 and best > 80)
+    window = _chaos_window(board, best, executioner)
+    if window_cap is not None:
+        window = min(window, window_cap)
+    candidates = []
+    for score, move in exact_scored:
+        if best - score > window:
+            continue
+        bonus, info = _chaos_bonus(board, move, score, best, executioner,
+                                   searcher=searcher)
+        # Guardrail: queen/rook offers need check, trap or near-best
+        # search compensation — never hang the big pieces for vibes.
+        piece = board.piece_at(move.from_square)
+        if (info["offered"] >= 400 and piece.piece_type in (chess.QUEEN,
+                                                            chess.ROOK)
+                and not info["check"] and not info["trap"]
+                and score < best - 60):
+            continue
+        candidates.append({"score": score, "move": move, "bonus": bonus,
+                           **info})
+    if not candidates:
+        candidates = [{"score": best, "move": exact_scored[0][1],
+                       "bonus": 0, "offered": 0, "trap": 0,
+                       "check": False, "tags": [], }]
+    weights = []
+    for cand in candidates:
+        tilt = (cand["score"] + cand["bonus"] - best) / CHAOS_TEMP
+        weights.append(2.718281828 ** max(-20.0, min(5.0, tilt)))
+    chosen = random.choices(candidates, weights=weights)[0]
+    info = {"window": window, "executioner": executioner, "best": best,
+            "candidates": candidates, "chosen": chosen}
+    return chosen["move"], info
+
+
+def pick_move(board, time_budget=2.0, random_cp=RANDOM_CP, max_depth=MAX_DEPTH,
+              chaos=None, opp_clock_ms=None):
+    move, _info = pick_move_info(board, time_budget, random_cp, max_depth,
+                                 chaos=chaos, opp_clock_ms=opp_clock_ms)
+    return move
+
+
+def pick_move_info(board, time_budget=2.0, random_cp=RANDOM_CP,
+                   max_depth=MAX_DEPTH, chaos=None, opp_clock_ms=None):
     """Iterative deepening until the time budget runs out.
 
-    Returns a legal move; the best move from the last fully completed
+    Returns (move, info). The best move from the last fully completed
     depth is kept, so the result is always sane even if time expires
-    mid-search. Mates are never randomized away.
+    mid-search. Mates are never randomized away. In chaos mode the
+    last slice of the budget exact-rescores near-best root moves
+    (PVS scores for non-best moves are only bounds) and softmax-picks
+    among those inside the chaos window with Tanam bonuses.
+    chaos=None means: env default, but deterministic when random_cp=0
+    (self-test / solid comparisons pass chaos explicitly).
     """
+    if chaos is None:
+        chaos = CHAOS_ENABLED and random_cp > 0
     legal = list(board.legal_moves)
     if len(legal) == 1:
-        return legal[0]
-    deadline = time.time() + max(0.05, time_budget)
-    searcher = Searcher(deadline)
+        return legal[0], {"chaos": chaos, "only_move": True}
+    start = time.time()
+    deadline = start + max(0.05, time_budget)
+    # Reserve time to exact-rescore root candidates in chaos mode.
+    phase_deadline = deadline
+    if chaos and time_budget >= 0.8:
+        phase_deadline = start + time_budget * 0.72
+    searcher = Searcher(phase_deadline, chaos=chaos)
     scored = None
+    completed_depth = 0
     depth = 1
     while depth <= max_depth:
         searcher.aborted = False
@@ -506,20 +839,22 @@ def pick_move(board, time_budget=2.0, random_cp=RANDOM_CP, max_depth=MAX_DEPTH):
                 break
             current.append((score, move))
             alpha = max(alpha, score)
-            if time.time() >= deadline:
+            if time.time() >= phase_deadline:
                 searcher.aborted = True
                 break
         if not searcher.aborted and current:
             current.sort(key=lambda s: s[0], reverse=True)
             scored = current
+            completed_depth = depth
             if scored[0][0] > MATE - 1000:
                 break  # forced mate found; take the fastest
-        if time.time() >= deadline or depth >= max_depth:
+        if time.time() >= phase_deadline or depth >= max_depth:
             break
         # Don't start a depth we likely can't finish: next depth costs
         # roughly 4-6x the elapsed time so far.
-        elapsed = time_budget - (deadline - time.time())
-        if elapsed > time_budget * 0.35:
+        elapsed = time.time() - start
+        phase_budget = phase_deadline - start
+        if elapsed > phase_budget * 0.35:
             break
         depth += 1
     if not scored:
@@ -527,14 +862,53 @@ def pick_move(board, time_budget=2.0, random_cp=RANDOM_CP, max_depth=MAX_DEPTH):
         scored = []
         for move in legal:
             board.push(move)
-            scored.append((-evaluate(board), move))
+            scored.append((-evaluate(board, chaos), move))
             board.pop()
         scored.sort(key=lambda s: s[0], reverse=True)
+        completed_depth = 0
     best = scored[0][0]
-    if best > MATE - 1000 or random_cp <= 0:
-        return scored[0][1]
-    near = [m for s, m in scored if best - s <= random_cp]
-    return random.choice(near)
+    info = {"chaos": chaos, "best": best, "depth": completed_depth,
+            "best_move": scored[0][1]}
+    if best > MATE - 1000:
+        return scored[0][1], info
+    if not chaos:
+        if random_cp <= 0:
+            return scored[0][1], info
+        near = [m for s, m in scored if best - s <= random_cp]
+        return random.choice(near), info
+    # Chaos: exact-rescore candidates whose PVS bound is near best.
+    # Unfinished rescores are dropped, never guessed.
+    exact = [(best, scored[0][1])]
+    if completed_depth >= 1 and time.time() < deadline:
+        searcher.deadline = deadline - min(0.25, time_budget * 0.12)
+        pool = [(s, m) for s, m in scored[1:]
+                if best - s <= CHAOS_CP + 140][:11]
+        for _bound, move in pool:
+            if time.time() >= searcher.deadline:
+                break
+            searcher.aborted = False
+            board.push(move)
+            score = -searcher.search(board, completed_depth - 1,
+                                     -MATE - 1, MATE + 1, 1)
+            board.pop()
+            if searcher.aborted:
+                break
+            exact.append((score, move))
+        exact.sort(key=lambda s: s[0], reverse=True)
+        best = exact[0][0]
+        info["best"] = best
+        info["best_move"] = exact[0][1]
+        if best > MATE - 1000:
+            return exact[0][1], info
+    elif completed_depth == 0:
+        exact = scored  # 1-ply scores are exact; window narrows below
+    searcher.deadline = deadline
+    searcher.aborted = False
+    move, chaos_info = _chaos_pick(
+        board, exact, best, opp_clock_ms, searcher,
+        window_cap=60 if completed_depth == 0 else None)
+    info.update(chaos_info)
+    return move, info
 
 
 def time_budget_for(clock_ms, inc_ms, speed):
@@ -1730,12 +2104,15 @@ def play_game(game_id):
                         continue
                     clock_ms = state.get("wtime" if color == chess.WHITE else "btime")
                     inc_ms = state.get("winc" if color == chess.WHITE else "binc", 0)
+                    opp_clock_ms = state.get(
+                        "btime" if color == chess.WHITE else "wtime")
                     move = None
                     if initial_fen in (None, "startpos"):
                         move = book_move(board)
                     if move is None:
                         budget = time_budget_for(clock_ms, inc_ms, speed)
-                        move = pick_move(board, time_budget=budget)
+                        move = pick_move(board, time_budget=budget,
+                                         opp_clock_ms=opp_clock_ms)
                     post_json(f"/api/bot/game/{game_id}/move/{move.uci()}")
                     print(f"game {game_id}: played {move.uci()}", flush=True)
             return  # stream ended cleanly (game over)
@@ -1834,6 +2211,64 @@ def self_test():
     elapsed = time.time() - t0
     assert elapsed < 3.0, f"too slow: {elapsed:.2f}s"
     print(f"middlegame timing test: {move.uci()} in {elapsed:.2f}s OK")
+
+    # --- Tanam playstyle: chaos, sacrifices, hidden nonsense ---
+    # Chaos never randomises away a mate.
+    random.seed(7)
+    move = pick_move(mate, time_budget=2.0, chaos=True)
+    assert move.uci() in ("b5e8", "e1e8"), f"chaos missed mate {move.uci()}"
+    print(f"chaos mate test: {move.uci()} OK")
+
+    # Greek gift Bxh7+ is detected as a sacrifice + trap and gets a
+    # big tilt; a quiet move in the same structure gets none.
+    greek = chess.Board("6k1/5ppp/8/8/8/3B4/5PPP/3Q2K1 w - - 0 1")
+    sac_move = chess.Move.from_uci("d3h7")
+    assert _offered_material(greek, sac_move) >= 200
+    bonus, info = _chaos_bonus(
+        greek, sac_move, 0, 0, False,
+        searcher=Searcher(time.time() + 3, chaos=True))
+    assert bonus >= 150 and "trap" in info["tags"], (bonus, info)
+    quiet_bonus, _ = _chaos_bonus(
+        greek, chess.Move.from_uci("d1d3"), 0, 0, False)
+    assert quiet_bonus < bonus // 3, (quiet_bonus, bonus)
+    print(f"chaos sacrifice/trap test: Bxh7 bonus {bonus} {info['tags']} OK")
+
+    # Rook bait Rxh7 (Kxh7 Qh5+ Kg8 Qh7#) reads as sac + trap.
+    bait = chess.Board("6k1/5ppp/8/8/8/8/5PPP/3Q2KR w - - 0 1")
+    bonus, info = _chaos_bonus(
+        bait, chess.Move.from_uci("h1h7"), 0, 0, False,
+        searcher=Searcher(time.time() + 3, chaos=True))
+    assert "trap" in info["tags"] and bonus >= 120, (bonus, info)
+    print(f"chaos rook-bait test: Rxh7 bonus {bonus} {info['tags']} OK")
+
+    # Randomness spread with a hard floor: equal Italian position,
+    # several seeds -> varied moves, none below best-window.
+    italian = chess.Board()
+    for uci in ("e2e4 e7e5 g1f3 b8c6 f1c4 f8c5 c2c3 g8f6 "
+                "d2d3 d7d6").split():
+        italian.push_uci(uci)
+    picks = set()
+    for seed in range(8):
+        random.seed(seed)
+        move, info = pick_move_info(italian, time_budget=0.9, chaos=True)
+        picks.add(move.uci())
+        assert info["best"] - info["chosen"]["score"] <= info["window"], info
+    assert len(picks) >= 3, f"chaos too predictable: {picks}"
+    print(f"chaos spread test: {sorted(picks)} OK")
+
+    # Executioner mode narrows the window when clearly winning.
+    assert _chaos_window(italian, 500, True) <= 50
+    assert _chaos_window(italian, 0, False) >= 120
+    # Gambit book exists in chaos mode only (King's Gambit f4 after
+    # 1.e4 e5); solid book never offers it.
+    kg = chess.Board()
+    kg.push_uci("e2e4")
+    kg.push_uci("e7e5")
+    chaos_firsts = {book_move(kg, chaos=True).uci() for _ in range(300)}
+    solid_firsts = {book_move(kg, chaos=False).uci() for _ in range(300)}
+    assert "f2f4" in chaos_firsts, chaos_firsts
+    assert "f2f4" not in solid_firsts, solid_firsts
+    print(f"chaos book test: gambits {sorted(chaos_firsts)} OK")
     # --- chat personality triggers (offline, fake sender) ---
     def make_brain(color=chess.WHITE, **kw):
         sent = []
